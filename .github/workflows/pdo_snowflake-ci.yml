@@ -52,9 +52,17 @@ jobs:
           else
             alpines="3.24"; runners="ubuntu-24.04"     # newest only, x86_64
           fi
-          matrix=$(for p in $pkgs; do for a in $alpines; do for r in $runners; do
-            jq -cn --arg p "$p" --arg a "$a" --arg r "$r" '{package:$p,alpine:$a,runner:$r}'
-          done; done; done | jq -sc .)
+          # php84's musl shims land in 3.24; older alpines need extra patches we
+          # haven't authored. Capture's fleet is 3.24-only, so scope php84-* to 3.24.
+          matrix=$(for p in $pkgs; do
+            case "$p" in
+              php84-*) pkg_alpines="3.24" ;;
+              *)       pkg_alpines="$alpines" ;;
+            esac
+            for a in $pkg_alpines; do for r in $runners; do
+              jq -cn --arg p "$p" --arg a "$a" --arg r "$r" '{package:$p,alpine:$a,runner:$r}'
+            done; done
+          done | jq -sc .)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "matrix ($([ "$FULL" = true ] && echo FULL || echo minimal)): $matrix"
 
