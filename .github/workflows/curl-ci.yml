@@ -1,0 +1,163 @@
+# CI entrypoint for the curl package project (monorepo layout).
+# Builds curl backported from alpine edge to v3.24 branch of the shared signed
+# apk repository at mmedia-stage.capturehighered.net.
+#
+# Target CVEs: 9 HIGHs (CVE-2026-111484, 111878, 111950-954, 124334, 125700/1)
+# all fixed in curl 8.24.0-r0.
+name: curl
+on:
+  push:
+    branches: [main, development]
+    paths:
+      - 'curl/packages/**'
+      - 'curl/bin/**'
+      - '.github/workflows/curl-ci.yml'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'curl/packages/**'
+      - 'curl/bin/**'
+      - '.github/workflows/curl-ci.yml'
+      - '.github/workflows/build.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  # Build matrix scoped by branch:
+  #   main            -> FULL: 3.24 × x86_64 + aarch64
+  #   development/PR  -> MINIMAL: 3.24 × x86_64
+  # We only backport curl for alpine 3.24 (Capture's fleet is 3.24-only).
+  discover:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: curl
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env:
+          FULL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          pkgs=$(ls -d packages/*/ | xargs -n1 basename)
+          alpines="3.24"
+          if [ "$FULL" = "true" ]; then
+            runners="ubuntu-24.04 ubuntu-24.04-arm"
+          else
+            runners="ubuntu-24.04"
+          fi
+          matrix=$(for p in $pkgs; do
+            for a in $alpines; do for r in $runners; do
+              jq -cn --arg p "$p" --arg a "$a" --arg r "$r" '{package:$p,alpine:$a,runner:$r}'
+            done; done
+          done | jq -sc .)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "matrix ($([ "$FULL" = true ] && echo FULL || echo minimal)): $matrix"
+
+  build:
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.discover.outputs.matrix) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      dir: curl
+      package: ${{ matrix.package }}
+      alpine: ${{ matrix.alpine }}
+      runner: ${{ matrix.runner }}
+    secrets: inherit
+
+  # e2e: install the built apk on a clean alpine container and verify it loads.
+  # No external creds required for curl, so always runs and always required
+  # (unlike pdo_snowflake which skips on missing snowflake creds).
+  e2e:
+    needs: [discover, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.discover.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    environment: Builder
+    defaults:
+      run:
+        working-directory: curl
+    env:
+      ALPINE_VER: ${{ matrix.alpine }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built apk (this version × arch)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apks-${{ matrix.package }}-${{ matrix.alpine }}-*
+          path: curl/dist
+          merge-multiple: true
+      - name: Run e2e against the shipped apk
+        run: |
+          arch=$(uname -m)
+          mkdir -p ".build/packages/packages/$arch"
+          cp dist/"${{ matrix.alpine }}"/"$arch"/*.apk ".build/packages/packages/$arch/"
+          ./bin/e2e "${{ matrix.package }}"
+
+  # Signed publish of all built apks (every alpine × arch) to S3/CloudFront.
+  # main-only; after e2e passes.
+  publish:
+    needs: [build, e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: Builder
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: curl
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.ABUILD_ACTIVE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require signing key
+        if: env.HAS_SIGNING_KEY != 'true'
+        run: |
+          echo "::error title=Missing signing key::ABUILD_ACTIVE_KEY unavailable to the publish job (Builder environment). Refusing to publish."
+          exit 1
+      - name: Restore signing key
+        run: |
+          mkdir -p .build/keys
+          name=$(basename "$(ls keys/keyring/*.rsa.pub | head -1)" .pub)
+          printf '%s' "${{ secrets.ABUILD_ACTIVE_KEY }}" > ".build/keys/$name"
+          cp "keys/keyring/$name.pub" ".build/keys/$name.pub"
+      - name: Download all apks (every version × arch)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apks-*
+          path: curl/dist
+          merge-multiple: true
+      - name: Assemble + sign every version × arch, then sync to S3/CloudFront
+        env:
+          AWS_ACCESS_KEY_ID:     ${{ secrets.AWS_MAIN_MMEDIA_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_MAIN_MMEDIA_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION:    ${{ vars.AWS_MMEDIA_REGION }}
+          PUBLISH_S3_TARGET:     ${{ vars.PUBLISH_S3_TARGET }}
+        run: |
+          set -eu
+          pkg=$(ls -d packages/*/ | head -1 | xargs basename)
+          vers=$(ls dist)
+          lastver=$(echo "$vers" | tail -1)
+          for ver in $vers; do
+            rm -rf .build/packages/packages; mkdir -p .build/packages/packages
+            for archdir in dist/"$ver"/*/; do
+              arch=$(basename "$archdir")
+              mkdir -p ".build/packages/packages/$arch"
+              cp "$archdir"/*.apk ".build/packages/packages/$arch/"
+            done
+            for arch in $(ls .build/packages/packages); do
+              ALPINE_VER="$ver" BACKEND=local ./bin/publish "$pkg" "$arch"
+            done
+          done
+          lastarch=$(ls .build/packages/packages | tail -1)
+          ALPINE_VER="$lastver" BACKEND=s3 ./bin/publish "$pkg" "$lastarch"

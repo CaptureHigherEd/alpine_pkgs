@@ -1,0 +1,28 @@
+# Per-package desired state. See auto/repo-structure.md.
+
+[package]
+name        = "curl"
+autonomy    = "notify"        # notify | propose | auto (start low, graduate on soak)
+
+[upstream]
+# curl backported from alpine edge to v3.24 branch of our custom apk repo.
+# Tracks alpine aports main branch; bump when edge ships a newer version.
+aports_repo    = "alpinelinux/aports"
+aports_path    = "main/curl"
+aports_channel = "master"
+
+[pins]
+pkgver = "8.24.0"
+pkgrel = "0"
+
+[publish]
+retain      = 3               # keep 3 newest per (pkg, arch)
+
+[e2e]
+enabled      = true
+required_env = []             # no creds required — install + load test only
+
+[status]
+last_built_at = ""
+last_result   = ""
+arches        = ["x86_64", "aarch64"]

@@ -1,0 +1,69 @@
+#!/bin/sh
+# verify-acceptance <package> [arch] — install the freshly built .apk into a
+# CLEAN alpine image and assert the publish gates. End-to-end "apk add-able and
+# the binary runs" proof, stronger than the in-build check() because it uses the
+# packaged artifact in a runtime-only image.
+#
+# Gates (all must pass; any fail => do NOT publish):
+#   1. all built .apks install cleanly (signed; verified against the repo key)
+#   2. curl --version matches the pkgver pinned in APKBUILD
+#   3. a basic HTTPS GET to a stable public URL returns 200 (exercises
+#      libcurl + openssl 3 + ca-certificates integration)
+#
+# Design note: this is the curl-project's own acceptance script, intentionally
+# a clean rewrite of the pdo_snowflake one — those PHP/snowflake-specific
+# gates do not apply to a C library backport. Mirrors the sqlite project's
+# verify-acceptance shape.
+set -eu
+die() { echo "verify-acceptance: $*" >&2; exit 2; }
+
+pkg=${1:-} ; [ -n "$pkg" ] || die "usage: verify-acceptance <package> [arch]"
+arch=${2:-$(uname -m)}
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ALPINE_VER=${ALPINE_VER:-3.24}
+IMAGE=${BUILD_IMAGE:-alpine:$ALPINE_VER}
+REPODEST="$REPO/.build/packages"
+KEYS="$REPO/.build/keys"
+
+# Pinned version from APKBUILD — drives the --version assertion below.
+apkb="$REPO/packages/$pkg/APKBUILD"
+[ -f "$apkb" ] || die "no APKBUILD at $apkb"
+expected_ver=$(sed -n 's/^pkgver=\(.*\)/\1/p' "$apkb" | head -1)
+[ -n "$expected_ver" ] || die "could not read pkgver from APKBUILD"
+
+apkfile=$(find "$REPODEST" -path "*/$arch/$pkg-[0-9]*.apk" 2>/dev/null | sort | tail -1)
+[ -n "$apkfile" ] || die "no built apk for $pkg/$arch under $REPODEST (run build-package first)"
+echo "verify-acceptance: $apkfile (expect curl $expected_ver)"
+
+command -v docker >/dev/null 2>&1 || die "need docker"
+
+# Script body uses $(cat <<'SCRIPT' … SCRIPT) so the inner body is fully
+# literal — inside we can use single AND double quotes freely.
+verify=$(cat <<'SCRIPT'
+set -eu
+cp /keys/*.rsa.pub /etc/apk/keys/ 2>/dev/null || true
+printf "%s\n" "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main" > /etc/apk/repositories
+apk update >/dev/null
+# 1) install ALL packaged apks (signed; key trusted above). curl ships
+#    multiple subpackages (libcurl, -static, -dev, -doc, completions);
+#    installing all exercises the -libs ABI and shell completions together.
+apk add --no-cache /artifact/*.apk >/dev/null
+# 2) version matches pkgver
+installed=$(curl --version | head -1 | awk '{print $2}')
+if [ "$installed" != "$EXPECTED_VER" ]; then
+	echo "::error::curl version mismatch: expected $EXPECTED_VER, got $installed"
+	exit 1
+fi
+# 3) HTTPS GET round-trip — ca-certificates-bundle + openssl + libcurl.
+status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 15 https://example.com/)
+if [ "$status" != "200" ]; then
+	echo "::error::curl HTTPS GET to example.com returned $status, expected 200"
+	exit 1
+fi
+echo "ACCEPTANCE PASS: curl $installed installs + HTTPS GET round-trip OK"
+SCRIPT
+)
+exec docker run --rm --user 0 -e ALPINE_VER="$ALPINE_VER" -e EXPECTED_VER="$expected_ver" \
+	-v "$(dirname "$apkfile")":/artifact:ro \
+	-v "$KEYS":/keys:ro \
+	"$IMAGE" sh -euc "$verify" _ "$apkfile"
