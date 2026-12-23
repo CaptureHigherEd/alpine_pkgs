@@ -35,7 +35,10 @@ echo "verify-acceptance: $apkfile (expect sqlite $expected_ver)"
 
 command -v docker >/dev/null 2>&1 || die "need docker"
 
-verify='
+# Script body uses $(cat <<'SCRIPT' … SCRIPT) so the inner body is fully
+# literal — inside we can use single AND double quotes freely. SQLite 3.55
+# strictly treats "x" as an identifier; the SQL below uses 'x' as literals.
+verify=$(cat <<'SCRIPT'
 set -eu
 cp /keys/*.rsa.pub /etc/apk/keys/ 2>/dev/null || true
 printf "%s\n" "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main" > /etc/apk/repositories
@@ -46,7 +49,7 @@ apk update >/dev/null
 #    and never actually exercise the version under test.
 apk add --no-cache /artifact/*.apk >/dev/null
 # 2) version matches pkgver
-installed=$(sqlite3 --version | awk "{print \$1}")
+installed=$(sqlite3 --version | awk '{print $1}')
 if [ "$installed" != "$EXPECTED_VER" ]; then
 	echo "::error::sqlite version mismatch: expected $EXPECTED_VER, got $installed"
 	exit 1
@@ -54,7 +57,7 @@ fi
 # 3) CRUD round-trip through in-memory db
 out=$(sqlite3 :memory: <<SQL
 CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
-INSERT INTO t (name) VALUES ("alice"), ("bob");
+INSERT INTO t (name) VALUES ('alice'), ('bob');
 SELECT name FROM t ORDER BY id;
 SQL
 )
@@ -65,7 +68,8 @@ if [ "$out" != "$expected" ]; then
 	exit 1
 fi
 echo "ACCEPTANCE PASS: sqlite $installed installs + CRUD round-trip OK"
-'
+SCRIPT
+)
 exec docker run --rm --user 0 -e ALPINE_VER="$ALPINE_VER" -e EXPECTED_VER="$expected_ver" \
 	-v "$(dirname "$apkfile")":/artifact:ro \
 	-v "$KEYS":/keys:ro \
