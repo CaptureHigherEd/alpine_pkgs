@@ -111,8 +111,12 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # Shared across all project workflows so sqlite, curl, pdo_snowflake
     # publishes never race on the same S3 APKINDEX for a given alpine_ver.
+    # `queue: max` (GHA May-2026 feature) keeps up to 100 pending; without
+    # it the default queue depth is 1 and a third arrival would cancel the
+    # second — not what we want when all three publish jobs start together.
     concurrency:
       group: alpine_pkgs-publish
+      queue: max
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: Builder

@@ -106,6 +106,17 @@ case "$idx_status" in
 				rm -f "$seed_dir/$name"
 				die "merge-seed: $name returned HTTP $apk_status from $public_prefix (index references it; refusing to publish a partial index)"
 			fi
+			# Published-file-wins: a fresh build of the SAME pkgver produces a .apk
+			# with a different checksum (build date embedded in the archive). If both
+			# the seeded file and the just-built file land in $dest, the order of
+			# `find` picks which one ships. If the new one ships, APKINDEX records
+			# the new checksum, but CloudFront still serves the old immutable .apk
+			# until the cache expires — so `apk add` fails checksum. Drop the newly
+			# built duplicate from the build output so only the published file is in
+			# staging. Preserves cache coherency; the version number has to move for
+			# the actual bytes to change.
+			find "$REPO/.build/packages" -path "*/$arch/$name" ! -path "*/_fetched/*" -print -delete 2>/dev/null \
+				| sed 's/^/publish: duplicate-drop (seeded wins): /' >&2 || true
 		done
 		echo "publish: merge-seed fetched $(echo "$names" | wc -w | tr -d ' ') existing apks from $public_prefix"
 		;;
@@ -122,7 +133,13 @@ rm -f "$tmp_idx"
 # from APKINDEX by an earlier publish that predates this merge logic. Each
 # line is REMOVED once that package re-publishes cleanly.
 # TODO IFS-1355-followup: remove after next pdo_snowflake publish succeeds.
-for orphan in php84-pdo_snowflake-2.9.1-r0.apk; do
+# (Dec 22 pdo_snowflake publish shipped these four — all got dropped from
+# APKINDEX when curl published this morning.)
+for orphan in \
+	php84-pdo_snowflake-2.9.1-r0.apk \
+	php83-pdo_snowflake-2.9.1-r0.apk \
+	libsnowflakeclient-dev-2.9.1-r0.apk \
+	libsnowflakeclient-static-2.9.1-r0.apk; do
 	[ -f "$seed_dir/$orphan" ] && continue
 	curl -fsS -o "$seed_dir/$orphan" --max-time 60 "$public_prefix/$orphan" 2>/dev/null \
 		|| rm -f "$seed_dir/$orphan"
