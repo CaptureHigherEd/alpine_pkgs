@@ -109,6 +109,11 @@ jobs:
   publish:
     needs: [build, e2e]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Shared across all project workflows so sqlite, curl, pdo_snowflake
+    # publishes never race on the same S3 APKINDEX for a given alpine_ver.
+    concurrency:
+      group: alpine_pkgs-publish
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: Builder
     permissions:

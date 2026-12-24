@@ -47,10 +47,13 @@ found=$(find "$src" -path "*/$arch/*.apk" 2>/dev/null || true)
 [ -n "$found" ] || { echo "publish: no built apks for $arch under $src" >&2; exit 2; }
 for a in $found; do cp -v "$a" "$dest/"; done
 
-# 2) prune: keep the $retain newest per package name (name-*.apk), older removed
+# 2) prune: keep the $retain newest per package name (name-<version>.apk).
+# IMPORTANT: match "<base>-[0-9]*.apk", NOT "<base>-*.apk", or a base like
+# "curl" would also glob curl-dbg, curl-dev, curl-doc, curl-static, ... and
+# retain=3 then silently drops those subpackages from the published tree.
 for base in $(ls "$dest"/*.apk 2>/dev/null | sed -E "s|.*/||; s/-[0-9].*//" | sort -u); do
 	n=0
-	for f in $(ls -1t "$dest/$base"-*.apk 2>/dev/null); do
+	for f in $(ls -1t "$dest/$base"-[0-9]*.apk 2>/dev/null); do
 		n=$((n+1)); [ "$n" -le "$retain" ] && continue
 		echo "prune: $f"; rm -f "$f"
 	done
@@ -70,42 +73,60 @@ echo "== published =="; ls -la "$dest"
 # Projects in this monorepo share one S3 prefix per (alpine_ver, repo, arch).
 # Each project only has its OWN .apks locally, so a naive `apk index` would
 # re-emit an index containing only this project's packages — wiping every
-# other project's entries from the published index. (The .apk files themselves
+# other project's entries from the shared index. (The .apk files themselves
 # survive since our S3 upload is cp, not sync --delete, but consumers resolve
 # via APKINDEX and would see "not found".)
 #
-# Fix: before signing a new index, download the current one and re-seed every
-# .apk it references into the build staging. The container below finds them
-# via `find .build/packages`, indexes the combined set, and uploads the result.
+# Fix: before signing a new index, read the current one from the PUBLIC
+# CloudFront URL (not aws s3 cp — the CI key is PutObject-only and cannot
+# read), extract every referenced <P>-<V>.apk, and download each into
+# .build/packages/_fetched/<arch>/. The container below finds them via
+# `find .build/packages` and `apk index` re-emits a full index.
 #
-# Needs only GetObject on known paths (APKINDEX.tar.gz + each <P>-<V>.apk).
-# No s3:ListBucket required.
-if [ "$BACKEND" = "s3" ] && command -v aws >/dev/null 2>&1 && [ -n "${PUBLISH_S3_TARGET:-}" ]; then
-	seed_dir="$REPO/.build/packages/_fetched/$arch"
-	rm -rf "$seed_dir"; mkdir -p "$seed_dir"
-	s3prefix="${PUBLISH_S3_TARGET%/}/v$ALPINE_VER/$PUBLISH_REPO/$arch"
-	tmp_idx=$(mktemp)
-	if aws s3 cp "$s3prefix/APKINDEX.tar.gz" "$tmp_idx" >/dev/null 2>&1; then
+# This runs in BOTH BACKEND=local AND BACKEND=s3 modes. The CI publish job
+# calls `BACKEND=local` once per arch to assemble each arch's APKINDEX, then
+# `BACKEND=s3` once for the last arch to push site/ in one recursive cp. If
+# the merge skipped the local runs, non-last arches would end up with a
+# project-only APKINDEX uploaded alongside the merged last arch.
+PUBLISH_PUBLIC_BASE=${PUBLISH_PUBLIC_BASE:-https://mmedia-stage.capturehighered.net/apk}
+public_prefix="${PUBLISH_PUBLIC_BASE%/}/v$ALPINE_VER/$PUBLISH_REPO/$arch"
+seed_dir="$REPO/.build/packages/_fetched/$arch"
+rm -rf "$seed_dir"; mkdir -p "$seed_dir"
+tmp_idx=$(mktemp)
+idx_status=$(curl -sS -o "$tmp_idx" -w '%{http_code}' --max-time 30 \
+	"$public_prefix/APKINDEX.tar.gz" || echo "000")
+case "$idx_status" in
+	200)
 		names=$(tar xzf "$tmp_idx" -O APKINDEX 2>/dev/null \
 			| awk 'BEGIN{FS=":"} /^P:/{p=$2} /^V:/ && p { print p"-"$2".apk"; p="" }')
 		for name in $names; do
-			aws s3 cp "$s3prefix/$name" "$seed_dir/$name" >/dev/null 2>&1 \
-				|| echo "publish: merge-seed missed $name (not in S3, skipping)" >&2
+			apk_status=$(curl -sS -o "$seed_dir/$name" -w '%{http_code}' --max-time 60 \
+				"$public_prefix/$name" || echo "000")
+			if [ "$apk_status" != "200" ]; then
+				rm -f "$seed_dir/$name"
+				die "merge-seed: $name returned HTTP $apk_status from $public_prefix (index references it; refusing to publish a partial index)"
+			fi
 		done
-	else
-		echo "publish: no previous APKINDEX at $s3prefix (first publish for this arch)" >&2
-	fi
-	rm -f "$tmp_idx"
+		echo "publish: merge-seed fetched $(echo "$names" | wc -w | tr -d ' ') existing apks from $public_prefix"
+		;;
+	404)
+		echo "publish: no previous APKINDEX at $public_prefix (first publish for this arch/ver)"
+		;;
+	*)
+		die "merge-seed: HTTP $idx_status reading $public_prefix/APKINDEX.tar.gz (refusing to publish without knowing current state)"
+		;;
+esac
+rm -f "$tmp_idx"
 
-	# One-time orphan recovery: .apk files that exist in S3 but were already
-	# dropped from APKINDEX by an earlier publish that predates this merge
-	# logic. Each line is REMOVED once that package re-publishes cleanly.
-	# TODO IFS-1355-followup: remove after next pdo_snowflake publish succeeds.
-	for orphan in php84-pdo_snowflake-2.9.1-r0.apk; do
-		[ -f "$seed_dir/$orphan" ] && continue
-		aws s3 cp "$s3prefix/$orphan" "$seed_dir/$orphan" >/dev/null 2>&1 || true
-	done
-fi
+# One-time orphan recovery: .apk files that exist in S3 but were dropped
+# from APKINDEX by an earlier publish that predates this merge logic. Each
+# line is REMOVED once that package re-publishes cleanly.
+# TODO IFS-1355-followup: remove after next pdo_snowflake publish succeeds.
+for orphan in php84-pdo_snowflake-2.9.1-r0.apk; do
+	[ -f "$seed_dir/$orphan" ] && continue
+	curl -fsS -o "$seed_dir/$orphan" --max-time 60 "$public_prefix/$orphan" 2>/dev/null \
+		|| rm -f "$seed_dir/$orphan"
+done
 # --- end merge-with-existing -----------------------------------------------
 
 docker run --rm --user 0 \
