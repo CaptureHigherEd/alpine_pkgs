@@ -41,11 +41,12 @@ fi
 # built apk for this pkg/arch
 apkfile=$(find "$REPO/.build/packages" -path "*/$arch/$pkg-[0-9]*.apk" 2>/dev/null | sort | tail -1)
 [ -n "$apkfile" ] || die "no built apk for $pkg/$arch under .build/packages — run build-package first"
-pdo_ref=$(sed -n 's/^_pdo_ref=//p' "$apkb" | head -1)   # pinned test-suite ref
+expected_ver=$(sed -n 's/^pkgver=\(.*\)/\1/p' "$apkb" | head -1)
+[ -n "$expected_ver" ] || die "could not read pkgver from APKBUILD"
 command -v docker >/dev/null 2>&1 || die "need docker"
 
 # forward the declared creds (by name, value inherited) + context into the container
-set -- --rm --user 0 -e "ALPINE_VER=$ALPINE_VER" -e "PDO_REF=$pdo_ref"
+set -- --rm --user 0 -e "ALPINE_VER=$ALPINE_VER" -e "EXPECTED_VER=$expected_ver"
 for v in $req; do set -- "$@" -e "$v"; done
 
 echo "e2e: $pkg ($arch, alpine $ALPINE_VER) against $(basename "$apkfile")"

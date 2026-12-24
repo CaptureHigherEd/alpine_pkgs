@@ -9,11 +9,10 @@ set -eu
 
 echo "e2e/curl: setup (alpine $(cat /etc/alpine-release 2>/dev/null))"
 
-# 1) version check — must be 8.24.0 (fix for 12+ CVEs including CVE-2026-111484)
+# 1) version check — pinned pkgver from APKBUILD, passed in by bin/e2e
 installed=$(curl --version | head -1 | awk '{print $2}')
-expected="8.24.0"
-if [ "$installed" != "$expected" ]; then
-	echo "::error::curl version mismatch: expected $expected, got $installed"
+if [ "$installed" != "$EXPECTED_VER" ]; then
+	echo "::error::curl version mismatch: expected $EXPECTED_VER, got $installed"
 	exit 1
 fi
 echo "curl version OK: $installed"

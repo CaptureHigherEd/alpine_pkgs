@@ -8,11 +8,10 @@ set -eu
 
 echo "e2e/sqlite: setup (alpine $(cat /etc/alpine-release 2>/dev/null))"
 
-# 1) version check — must be 3.55.0 (fix for CVE-2026-119586)
+# 1) version check — pinned pkgver from APKBUILD, passed in by bin/e2e
 installed=$(sqlite3 --version | awk '{print $1}')
-expected="3.55.0"
-if [ "$installed" != "$expected" ]; then
-	echo "::error::sqlite version mismatch: expected $expected, got $installed"
+if [ "$installed" != "$EXPECTED_VER" ]; then
+	echo "::error::sqlite version mismatch: expected $EXPECTED_VER, got $installed"
 	exit 1
 fi
 echo "sqlite version OK: $installed"

@@ -16,8 +16,8 @@ die() { echo "publish: $*" >&2; exit 2; }
 pkg=${1:-} ; [ -n "$pkg" ] || die "usage: publish <package> [arch]"
 arch=${2:-$(uname -m)}
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-IMAGE=${BUILD_IMAGE:-alpine:3.22}
-ALPINE_VER=${ALPINE_VER:-3.22}
+ALPINE_VER=${ALPINE_VER:-3.24}
+IMAGE=${BUILD_IMAGE:-alpine:$ALPINE_VER}
 PUBLISH_REPO=${PUBLISH_REPO:-main}
 BACKEND=${BACKEND:-local}
 
