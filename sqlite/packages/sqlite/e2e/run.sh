@@ -32,10 +32,13 @@ fi
 echo "sqlite CRUD round-trip OK"
 
 # 3) libsqlite3.so.0 loads (checks the -libs subpackage ABI)
+# The SONAME is libsqlite3.so.0 (symlink). The real file is named by sqlite's
+# version scheme — libsqlite3.so.3.X.Y — not by SONAME major, so match broadly.
 apk add --no-cache file >/dev/null
-lib=$(find / -name 'libsqlite3.so.0*' -type f 2>/dev/null | head -1)
-[ -n "$lib" ] || { echo "::error::libsqlite3.so.0 not installed"; exit 1; }
-file "$lib" | grep -q "ELF .* shared object" || { echo "::error::libsqlite3.so.0 is not a valid ELF"; exit 1; }
+lib=$(find /usr/lib -type f -name 'libsqlite3.so.*' 2>/dev/null | head -1)
+[ -n "$lib" ] || { echo "::error::libsqlite3.so.* not installed"; exit 1; }
+file "$lib" | grep -q "ELF .* shared object" || { echo "::error::$lib is not a valid ELF"; exit 1; }
+[ -e /usr/lib/libsqlite3.so.0 ] || { echo "::error::SONAME symlink libsqlite3.so.0 missing"; exit 1; }
 echo "libsqlite3.so.0 OK: $lib"
 
 echo "e2e/sqlite: all checks passed"

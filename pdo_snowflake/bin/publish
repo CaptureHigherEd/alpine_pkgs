@@ -66,6 +66,48 @@ abuild-sign -k "$priv" APKINDEX.tar.gz
 cp /keys/*.rsa.pub /repo/site/keyring/
 echo "== published =="; ls -la "$dest"
 '
+# --- Merge with previously-published index ---------------------------------
+# Projects in this monorepo share one S3 prefix per (alpine_ver, repo, arch).
+# Each project only has its OWN .apks locally, so a naive `apk index` would
+# re-emit an index containing only this project's packages — wiping every
+# other project's entries from the published index. (The .apk files themselves
+# survive since our S3 upload is cp, not sync --delete, but consumers resolve
+# via APKINDEX and would see "not found".)
+#
+# Fix: before signing a new index, download the current one and re-seed every
+# .apk it references into the build staging. The container below finds them
+# via `find .build/packages`, indexes the combined set, and uploads the result.
+#
+# Needs only GetObject on known paths (APKINDEX.tar.gz + each <P>-<V>.apk).
+# No s3:ListBucket required.
+if [ "$BACKEND" = "s3" ] && command -v aws >/dev/null 2>&1 && [ -n "${PUBLISH_S3_TARGET:-}" ]; then
+	seed_dir="$REPO/.build/packages/_fetched/$arch"
+	rm -rf "$seed_dir"; mkdir -p "$seed_dir"
+	s3prefix="${PUBLISH_S3_TARGET%/}/v$ALPINE_VER/$PUBLISH_REPO/$arch"
+	tmp_idx=$(mktemp)
+	if aws s3 cp "$s3prefix/APKINDEX.tar.gz" "$tmp_idx" >/dev/null 2>&1; then
+		names=$(tar xzf "$tmp_idx" -O APKINDEX 2>/dev/null \
+			| awk 'BEGIN{FS=":"} /^P:/{p=$2} /^V:/ && p { print p"-"$2".apk"; p="" }')
+		for name in $names; do
+			aws s3 cp "$s3prefix/$name" "$seed_dir/$name" >/dev/null 2>&1 \
+				|| echo "publish: merge-seed missed $name (not in S3, skipping)" >&2
+		done
+	else
+		echo "publish: no previous APKINDEX at $s3prefix (first publish for this arch)" >&2
+	fi
+	rm -f "$tmp_idx"
+
+	# One-time orphan recovery: .apk files that exist in S3 but were already
+	# dropped from APKINDEX by an earlier publish that predates this merge
+	# logic. Each line is REMOVED once that package re-publishes cleanly.
+	# TODO IFS-1355-followup: remove after next pdo_snowflake publish succeeds.
+	for orphan in php84-pdo_snowflake-2.9.1-r0.apk; do
+		[ -f "$seed_dir/$orphan" ] && continue
+		aws s3 cp "$s3prefix/$orphan" "$seed_dir/$orphan" >/dev/null 2>&1 || true
+	done
+fi
+# --- end merge-with-existing -----------------------------------------------
+
 docker run --rm --user 0 \
 	-e ALPINE_VER="$ALPINE_VER" -e PUBLISH_REPO="$PUBLISH_REPO" -e arch="$arch" -e retain="$retain" \
 	-v "$REPO":/repo -v "$REPO/.build/keys":/keys:ro \
