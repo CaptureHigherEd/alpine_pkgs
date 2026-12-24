@@ -11,13 +11,15 @@ on:
       - 'pdo_snowflake/packages/**'
       - 'pdo_snowflake/bin/**'
       - 'pdo_snowflake/llm/**'
-      - '.github/workflows/**'
+      - '.github/workflows/pdo_snowflake-ci.yml'
+      - '.github/workflows/build.yml'
   pull_request:
     paths:
       - 'pdo_snowflake/packages/**'
       - 'pdo_snowflake/bin/**'
       - 'pdo_snowflake/llm/**'
-      - '.github/workflows/**'
+      - '.github/workflows/pdo_snowflake-ci.yml'
+      - '.github/workflows/build.yml'
   workflow_dispatch: {}
 
 # Grant write so the reusable build.yml can push the fix-loop PR branch. A

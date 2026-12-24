@@ -1,0 +1,76 @@
+#!/bin/sh
+# verify-acceptance <package> [arch] — install the freshly built .apk into a
+# CLEAN alpine image and assert the publish gates. End-to-end "apk add-able and
+# the binary runs" proof, stronger than the in-build check() because it uses the
+# packaged artifact in a runtime-only image.
+#
+# Gates (all must pass; any fail => do NOT publish):
+#   1. the .apk installs cleanly (signed; verified against the repo key)
+#   2. sqlite3 --version matches the pkgver pinned in APKBUILD
+#   3. an in-memory CRUD round-trip through sqlite3 produces expected output
+#
+# Design note: this is the sqlite-project's own acceptance script, intentionally
+# a clean rewrite of the pdo_snowflake one — those PHP/snowflake-specific gates
+# do not apply to a C library backport.
+set -eu
+die() { echo "verify-acceptance: $*" >&2; exit 2; }
+
+pkg=${1:-} ; [ -n "$pkg" ] || die "usage: verify-acceptance <package> [arch]"
+arch=${2:-$(uname -m)}
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ALPINE_VER=${ALPINE_VER:-3.24}
+IMAGE=${BUILD_IMAGE:-alpine:$ALPINE_VER}
+REPODEST="$REPO/.build/packages"
+KEYS="$REPO/.build/keys"
+
+# Pinned version from APKBUILD — drives the --version assertion below.
+apkb="$REPO/packages/$pkg/APKBUILD"
+[ -f "$apkb" ] || die "no APKBUILD at $apkb"
+expected_ver=$(sed -n 's/^pkgver=\(.*\)/\1/p' "$apkb" | head -1)
+[ -n "$expected_ver" ] || die "could not read pkgver from APKBUILD"
+
+apkfile=$(find "$REPODEST" -path "*/$arch/$pkg-[0-9]*.apk" 2>/dev/null | sort | tail -1)
+[ -n "$apkfile" ] || die "no built apk for $pkg/$arch under $REPODEST (run build-package first)"
+echo "verify-acceptance: $apkfile (expect sqlite $expected_ver)"
+
+command -v docker >/dev/null 2>&1 || die "need docker"
+
+# Script body uses $(cat <<'SCRIPT' … SCRIPT) so the inner body is fully
+# literal — inside we can use single AND double quotes freely. SQLite 3.55
+# strictly treats "x" as an identifier; the SQL below uses 'x' as literals.
+verify=$(cat <<'SCRIPT'
+set -eu
+cp /keys/*.rsa.pub /etc/apk/keys/ 2>/dev/null || true
+printf "%s\n" "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main" > /etc/apk/repositories
+apk update >/dev/null
+# 1) install ALL packaged apks (signed; key trusted above). sqlite ships
+#    multiple subpackages (-libs, -static, -dev, -doc); without installing
+#    OUR -libs the test would silently fall back to the official 3.54.1-r1
+#    and never actually exercise the version under test.
+apk add --no-cache /artifact/*.apk >/dev/null
+# 2) version matches pkgver
+installed=$(sqlite3 --version | awk '{print $1}')
+if [ "$installed" != "$EXPECTED_VER" ]; then
+	echo "::error::sqlite version mismatch: expected $EXPECTED_VER, got $installed"
+	exit 1
+fi
+# 3) CRUD round-trip through in-memory db
+out=$(sqlite3 :memory: <<SQL
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t (name) VALUES ('alice'), ('bob');
+SELECT name FROM t ORDER BY id;
+SQL
+)
+expected="alice
+bob"
+if [ "$out" != "$expected" ]; then
+	echo "::error::sqlite CRUD round-trip wrong output: $out"
+	exit 1
+fi
+echo "ACCEPTANCE PASS: sqlite $installed installs + CRUD round-trip OK"
+SCRIPT
+)
+exec docker run --rm --user 0 -e ALPINE_VER="$ALPINE_VER" -e EXPECTED_VER="$expected_ver" \
+	-v "$(dirname "$apkfile")":/artifact:ro \
+	-v "$KEYS":/keys:ro \
+	"$IMAGE" sh -euc "$verify" _ "$apkfile"
