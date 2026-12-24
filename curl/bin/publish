@@ -59,8 +59,26 @@ for base in $(ls "$dest"/*.apk 2>/dev/null | sed -E "s|.*/||; s/-[0-9].*//" | so
 	done
 done
 
-# 3) index  4) sign
+# 2.5) validate: drop apks that fail apk verify (bad format or bad signature).
+# Defense against pre-existing S3 corruption surfacing through merge-seed
+# or orphan recovery, and against a corrupt fresh build shipping. Without
+# this, one unreadable .apk (file format invalid) kills the whole publish
+# and the shared index stays stale — exactly what happened with the
+# Dec 22 libsnowflakeclient-static-2.9.1-r0.apk aarch64 upload.
+#
+# Using `apk verify` (not `apk index`): per Serhii, verify catches more of
+# the Dec 22 corrupt files than index does. Capturing stderr into $err so
+# the log tells us WHY it was skipped (corruption vs permissions vs disk
+# vs untrusted signature — matters when debugging the next incident).
 cd "$dest"
+for f in *.apk; do
+	if ! err=$(apk verify "$f" 2>&1); then
+		echo "publish: SKIP unverifiable .apk: $f — $err" >&2
+		rm -f "$f"
+	fi
+done
+
+# 3) index  4) sign
 apk index -o APKINDEX.tar.gz *.apk
 abuild-sign -k "$priv" APKINDEX.tar.gz
 
