@@ -59,8 +59,21 @@ for base in $(ls "$dest"/*.apk 2>/dev/null | sed -E "s|.*/||; s/-[0-9].*//" | so
 	done
 done
 
-# 3) index  4) sign
+# 2.5) validate: drop apks that apk index cannot parse.
+# Defense against pre-existing S3 corruption surfacing through merge-seed
+# or orphan recovery, and against a corrupt fresh build shipping. Without
+# this, one unreadable .apk (file format invalid) kills the whole publish
+# and the shared index stays stale — exactly what happened with the
+# Dec 22 libsnowflakeclient-static-2.9.1-r0.apk aarch64 upload.
 cd "$dest"
+for f in *.apk; do
+	if ! apk index -o /dev/null "$f" >/dev/null 2>&1; then
+		echo "publish: SKIP unindexable .apk (file format invalid): $f" >&2
+		rm -f "$f"
+	fi
+done
+
+# 3) index  4) sign
 apk index -o APKINDEX.tar.gz *.apk
 abuild-sign -k "$priv" APKINDEX.tar.gz
 
